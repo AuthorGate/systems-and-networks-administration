@@ -1,0 +1,620 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning,shapes.geometric,arrows.meta,fit,backgrounds,calc}
+\usepackage{caption}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\captionsetup{font=small,labelfont=bf}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\definecolor{codebg}{HTML}{F5F5F5}
+\definecolor{codekw}{HTML}{1F4E9E}
+\definecolor{codecm}{HTML}{6A737D}
+\lstdefinelanguage{HCL}{
+  morekeywords={job,group,task,config,resources,service,network,port,constraint,update,restart,template,artifact,volume,volume_mount,periodic,parameterized,check,client,host_volume,server,acl,tls,telemetry,plugin},
+  sensitive=true, morecomment=[l]{\#}, morestring=[b]"
+}
+\lstset{
+  language=HCL, basicstyle=\ttfamily\footnotesize, backgroundcolor=\color{codebg},
+  keywordstyle=\color{codekw}\bfseries, commentstyle=\color{codecm}\itshape,
+  frame=single, rulecolor=\color{black!15}, breaklines=true, columns=fullflexible,
+  aboveskip=6pt, belowskip=6pt, xleftmargin=2pt, xrightmargin=2pt
+}
+
+\title{\textbf{MediNomad}\\[3pt]\Large Hospital Workload Orchestration System\\[3pt]\large Based on HashiCorp Nomad\\[6pt]\normalsize Systems and Networks Administration}
+\author{Malak Suliman}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Small and medium hospitals often run a mixture of old and new software---a legacy Java information system, containerized imaging servers, nightly backups---on a few ordinary machines, in places where electricity and network connectivity are unreliable. When one machine fails, staff restart services by hand. This report studies HashiCorp Nomad, a workload orchestrator, and answers five questions about it: what it is, where it is used, when it is the right tool, why it is used, and how it is used. It then proposes \textbf{MediNomad}, a prototype architecture that applies Nomad to a hospital: a three-server cluster on the local network, a legacy hospital information system run as a plain Java program, a medical-image store with persistent storage, scheduled encrypted backups, on-demand reports and monitoring. The practical part was carried out on a single machine with the Nomad development agent: five job files were validated, a monitoring job (Prometheus node-exporter) was run and verified through the web UI, the command line and its metrics endpoint, and Nomad restarted the task automatically after its container was stopped. The hospital jobs themselves and the loss of a whole machine were \emph{not} tested; Section~\ref{sec:eval} lists exactly what was and was not shown.
+\end{abstract}
+
+%------------------------------------------------------------------
+\section{Introduction}
+A hospital's IT services affect patient care: a doctor who cannot open a patient record or an X-ray image loses time that matters. In many local hospitals, hotels and companies the typical setup is one application per machine, started and repaired by hand. This is fragile (one dead machine means one dead service), wasteful (some machines idle while others are overloaded) and hard to hand over to a new administrator.
+
+\textbf{Workload orchestration} addresses this. The administrator \emph{declares} what should run---which programs, how many copies, with what resources---and software decides \emph{where} each one runs, starts it, watches it and repairs it when something fails. Kubernetes is the best-known orchestrator. It is designed for containers and is built from several cooperating components. Nomad is a smaller alternative that also runs programs that are not containers \cite{nomad-readme,nomad-vs-k8s}.
+
+\textbf{Objective.} The goals of this work are: (i) to understand Nomad from its repository and official documentation; (ii) to run a real Nomad job and record what actually happens, including a failure; and (iii) to propose a realistic hospital application, MediNomad, as a prototype and architectural proposal, not as a finished hospital system.
+
+\textbf{Why Nomad?} Three properties fit the hospital setting: it runs legacy programs (such as a Java JAR) next to containers without requiring everything to be containerized; it is distributed as a single binary used for both servers and clients, which keeps operation light for a small team \cite{nomad-vs-k8s}; and it works inside a single local network without any cloud service.
+
+\textbf{Structure.} Sections 2--4 are the study of Nomad. Section 5 reports the practical work with screenshots. Section 6 presents MediNomad, Section 7 discusses security and reliability, Section 8 evaluates what was shown, and Section 9 concludes.
+
+%------------------------------------------------------------------
+\section{Understanding HashiCorp Nomad}
+
+\subsection{What is Nomad?}
+Nomad is a workload orchestrator from HashiCorp. Its repository describes it as a simple and flexible tool to deploy and manage containers (Docker, Podman), non-containerized applications (executables, Java) and virtual machines (QEMU) across on-premises and cloud infrastructure, on Linux, Windows and macOS \cite{nomad-readme}. It is written in Go and published under the BUSL-1.1 license; a commercial Enterprise edition also exists \cite{nomad-readme}. Work is described in files written in HCL, a human-readable configuration language \cite{nomad-jobspec}.
+
+\subsection{Where is it used?}
+Nomad is designed for multi-datacenter and multi-region deployments and is cloud-agnostic: it can schedule on bare-metal servers in a private datacenter alongside machines in AWS, Azure or GCE \cite{nomad-usecases}. Documented adopters include Cloudflare (one Nomad server cluster per location and a client on every machine) \cite{cs-cloudflare}, Target (microservices across public and private clouds) \cite{cs-target} and Exact Sciences, a cancer-diagnostics company that runs laboratory workloads on a Nomad-based platform in a regulated industry \cite{cs-exact}. The repository states that Nomad has been proven at clusters of more than 10{,}000 nodes \cite{nomad-readme}. At the other extreme, a single laptop can run a development agent, which is what this report uses.
+
+\subsection{When should it be used?}
+Nomad is a good fit when:
+\begin{itemize}
+  \item the organization runs a \emph{mix} of containers, legacy binaries or JARs and batch tasks, and does not want to containerize everything first;
+  \item the team is small and wants low operational overhead: Nomad ships as a single binary for both clients and servers \cite{nomad-vs-k8s};
+  \item workloads must survive failures automatically;
+  \item infrastructure spans several sites, or mixes on-premises and cloud machines.
+\end{itemize}
+Kubernetes remains the stronger choice when a team needs its very large ecosystem and community and runs mostly containerized microservices; Nomad's ecosystem is smaller \cite{nomad-vs-k8s,k8s-compare}.
+
+\subsection{Why is it used?}
+The official documentation names five core use cases \cite{nomad-usecases}, summarized in Table~\ref{tab:usecases-core}. The common thread is replacing manual operations with declared, self-healing workloads.
+
+\begin{table}[ht]
+\centering\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.4cm}Y}
+\toprule
+\textbf{Use case} & \textbf{What Nomad provides}\\
+\midrule
+Docker orchestration & First-class Docker workflow, automatic placement, job updates, failure handling, Consul/Vault integration.\\
+Legacy applications & Runs static binaries, JARs and simple OS commands directly, isolated and bin-packed, without containerizing them.\\
+Microservices & Works with Consul for service registration and dynamic configuration files.\\
+Batch processing & Native batch and parameterized jobs with high scheduling throughput.\\
+Multi-region / multi-cloud & Federated regions; incremental migration to the cloud and cloud bursting.\\
+\bottomrule
+\end{tabularx}
+\caption{The five core Nomad use cases \cite{nomad-usecases}.}\label{tab:usecases-core}
+\end{table}
+
+\subsection{Main features and capabilities}
+\begin{itemize}
+  \item \textbf{Declarative jobs}: the user states the desired state; Nomad works out the placement \cite{nomad-arch}.
+  \item \textbf{Bin packing and constraints}: placement fills machines efficiently while respecting rules such as \texttt{distinct\_hosts} \cite{nomad-sched,nomad-jobspec}.
+  \item \textbf{Self-healing}: failed tasks are restarted by a configurable restart policy \cite{nomad-restart}.
+  \item \textbf{Multiple workload types}: containers, Java, executables and VMs through task drivers \cite{nomad-readme}.
+  \item \textbf{Job types}: long-running \texttt{service} jobs, one-off or scheduled \texttt{batch} jobs, and \texttt{system} jobs that run on every node \cite{nomad-jobspec}.
+  \item \textbf{Rolling updates} with automatic revert, built-in service registration and health checks \cite{nomad-jobspec,nomad-tutorial}.
+  \item \textbf{Security building blocks}: ACLs, mutual TLS, gossip encryption and Vault integration \cite{nomad-security}.
+  \item \textbf{Web UI, CLI and API}: the same state can be inspected in all three, as shown in Section~\ref{sec:practical}.
+\end{itemize}
+
+\subsection{Nomad and Docker}
+Nomad and Docker are not alternatives; they work at different levels (Table~\ref{tab:docker}). Docker runs containers on a machine through its daemon. Nomad decides which machine should run a workload and for how long, and for container workloads it uses a \emph{Docker task driver} that asks the local Docker daemon to pull the image and run the container \cite{nomad-docker}. The driver names each container \texttt{\{task\}-\{allocation-id\}}, which is why the container seen in Figure~\ref{fig:after} carries the allocation ID. A running Docker daemon is a requirement on every client that uses the driver \cite{nomad-docker}.
+
+\begin{table}[ht]
+\centering\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.0cm}YY}
+\toprule
+ & \textbf{Docker} & \textbf{Nomad}\\
+\midrule
+Main role & Builds and runs containers on one host through a daemon. & Schedules and manages workloads across many machines.\\
+Scope & A single machine. & Clients in many datacenters and regions, managed by servers \cite{nomad-arch}.\\
+Workload types & Containers. & Containers, Java programs, executables and VMs, through drivers \cite{nomad-readme}.\\
+Relationship & Runs the container when asked. & Describes and places the task; its Docker driver uses Docker \cite{nomad-docker}.\\
+\bottomrule
+\end{tabularx}
+\caption{Different roles of Docker and Nomad.}\label{tab:docker}
+\end{table}
+
+%------------------------------------------------------------------
+\section{Nomad Architecture and Components}
+
+\subsection{Servers and clients}
+A Nomad cluster has two kinds of agents. \textbf{Servers} accept jobs, manage clients and compute task placements. \textbf{Clients} are the machines that run the work; a client registers with the servers with its available resources, attributes and installed drivers, sends heartbeats and waits for allocations \cite{nomad-arch}. The servers of a region form one consensus group and elect a \emph{leader}; a region is expected to have three or five servers, because consensus becomes slower as more servers are added \cite{nomad-arch}. There is no limit on the number of clients, and one region may contain clients from several datacenters. Regions are fully independent and do not share jobs, clients or state \cite{nomad-arch}. Agents communicate over three ports: 4646 (HTTP, used by the CLI and web UI), 4647 (RPC) and 4648 (gossip, between servers) \cite{nomad-security}. Figure~\ref{fig:nomadarch} shows the structure.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  every node/.style={font=\footnotesize},
+  op/.style={draw,rounded corners,fill=gray!12,minimum width=4.2cm,minimum height=0.8cm,align=center},
+  srv/.style={draw,rounded corners,fill=blue!8,minimum width=3.4cm,minimum height=1.1cm,align=center},
+  cli/.style={draw,rounded corners,fill=green!8,minimum width=3.6cm,minimum height=1.1cm,align=center},
+  tsk/.style={draw,fill=orange!12,minimum width=1.5cm,minimum height=0.6cm,align=center,font=\scriptsize},
+  >={Stealth[length=2mm]}]
+  \node[op] (op) {Operator: CLI / web UI / API\\(job file in HCL)};
+  \node[srv,below=1.1cm of op,xshift=-4.3cm] (s1) {Server\\(follower)};
+  \node[srv,below=1.1cm of op] (s2) {Server (leader)\\evaluation broker, plan queue,\\scheduler workers};
+  \node[srv,below=1.1cm of op,xshift=4.3cm] (s3) {Server\\(follower)};
+  \begin{scope}[on background layer]
+    \node[draw,dashed,rounded corners,fit=(s1)(s2)(s3),inner sep=7pt,label={[font=\scriptsize]above right:Servers of one region: Raft consensus, 3 or 5 servers}] (sbox) {};
+  \end{scope}
+  \node[cli,below=2.0cm of s1] (c1) {Client node 1\\Nomad agent\\drivers: docker, java, exec};
+  \node[cli,below=2.0cm of s2] (c2) {Client node 2\\Nomad agent\\drivers: docker, java, exec};
+  \node[cli,below=2.0cm of s3] (c3) {Client node 3\\Nomad agent\\drivers: docker, java, exec};
+  \node[tsk,below=4mm of c1,xshift=-0.9cm] {task A};
+  \node[tsk,below=4mm of c1,xshift=0.9cm] {task B};
+  \node[tsk,below=4mm of c2,xshift=-0.9cm] {task C};
+  \node[tsk,below=4mm of c2,xshift=0.9cm] {task D};
+  \node[tsk,below=4mm of c3] {task E};
+  \draw[->] (op) -- (sbox.north);
+  \draw[<->] (sbox.south -| c1) -- node[left,font=\scriptsize,align=right] {RPC: register,\\heartbeat,\\allocations} (c1.north);
+  \draw[<->] (sbox.south -| c2) -- (c2.north);
+  \draw[<->] (sbox.south -| c3) -- (c3.north);
+\end{tikzpicture}
+\caption{Nomad architecture. The operator submits a job to the servers; the servers decide the placement and create allocations; clients run the tasks through their drivers and report back \cite{nomad-arch}.}\label{fig:nomadarch}
+\end{figure}
+
+\subsection{Jobs, task groups and tasks}
+A \textbf{job} is the declaration of a workload (the desired state). A job contains one or more \textbf{task groups}; a group is the unit of scheduling, and all its tasks are placed on the same client. A \textbf{task} is the smallest unit of work and is run by a \textbf{driver} \cite{nomad-glossary,nomad-jobspec}. The job type decides the behavior: \texttt{service} (long-running), \texttt{batch} (runs to completion, possibly periodic or parameterized) and \texttt{system} (one instance on every eligible client) \cite{nomad-jobspec}.
+
+\subsection{The scheduler}\label{sec:sched}
+When the desired state (a job is submitted, changed or removed) or the actual state (a node fails) changes, Nomad creates an \textbf{evaluation}. Evaluations wait in an evaluation broker on the leader; scheduling workers (by default one per CPU core) take them and run the scheduler that matches the job type (service, batch, system and others) \cite{nomad-sched}. The scheduler works in two phases: \emph{feasibility checking} removes nodes that cannot run the job (wrong datacenter, unhealthy, missing driver, failed constraints), and \emph{ranking} scores the remaining nodes, mainly for bin packing, with a default rule that spreads copies of a task group apart. The result is a \emph{plan} sent to the leader's plan queue; since schedulers run in parallel without locks, Nomad is \emph{optimistically concurrent} and the leader rejects conflicting plans \cite{nomad-sched}.
+
+\subsection{Allocations}
+An \textbf{allocation} is the assignment of a task group to a specific client node. The scheduler's plan creates, updates or stops allocations, and clients pick them up and start or stop the tasks \cite{nomad-sched}. In the screenshots of Section~\ref{sec:practical}, the allocation is the object that carries the status (\emph{running}), the client it runs on and the task events.
+
+\subsection{Drivers}
+A task driver is the plugin that actually runs a task. The documentation lists, among others, the Docker driver, the Java driver, the isolated fork/exec driver (\texttt{exec}), the raw fork/exec driver (\texttt{raw\_exec}) and the QEMU driver \cite{nomad-docker,nomad-readme}. A client only receives tasks whose driver it has, which is part of the feasibility check. MediNomad uses the \texttt{java} driver for the legacy hospital system and the \texttt{docker} driver for everything else.
+
+\subsection{Job lifecycle}
+Figure~\ref{fig:lifecycle} summarizes the life of a job. The same loop handles failures: when a node or allocation fails, the actual state differs from the desired state, a new evaluation is created and the scheduler places replacements \cite{nomad-sched}. Failures that Nomad can repair \emph{inside} the allocation, such as a task that exits, are handled earlier by the client through the restart policy (Section~\ref{sec:restart}) \cite{nomad-restart}.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  st/.style={draw,rounded corners,fill=blue!8,minimum width=3.4cm,minimum height=1.2cm,align=center,font=\footnotesize,text width=3.1cm},
+  >={Stealth[length=2mm]}]
+  \node[st] (a) {\textbf{1.} Operator submits a job (desired state)};
+  \node[st,right=8mm of a] (b) {\textbf{2.} An evaluation is created and queued in the broker};
+  \node[st,right=8mm of b,fill=green!8] (c) {\textbf{3.} A scheduler worker filters (feasibility) and ranks nodes};
+  \node[st,below=9mm of c,fill=green!8] (d) {\textbf{4.} The plan is checked and applied by the leader};
+  \node[st,left=8mm of d] (e) {\textbf{5.} Allocations are created for chosen client nodes};
+  \node[st,left=8mm of e,fill=orange!12] (f) {\textbf{6.} Clients run the tasks through drivers and report status};
+  \draw[->] (a) -- (b); \draw[->] (b) -- (c); \draw[->] (c) -- (d); \draw[->] (d) -- (e); \draw[->] (e) -- (f);
+  \node[draw,dashed,rounded corners,below=7mm of e,font=\scriptsize,align=center,text width=6.6cm] (loop) {A failure or change (for example a lost node) creates a \textbf{new evaluation}: the cycle returns to step 2.};
+  \draw[->,dashed] (f.south) |- (loop.west);
+  \draw[->,dashed] (loop.east) -| ([xshift=0.4cm]d.south east) -- (d.south east);
+\end{tikzpicture}
+\caption{Life cycle of a Nomad job, from submission to running tasks \cite{nomad-sched}.}\label{fig:lifecycle}
+\end{figure}
+
+%------------------------------------------------------------------
+\section{Use Cases and Real-World Applications}
+Table~\ref{tab:usecases} connects typical application types to Nomad features and states when Nomad is a good choice for each. Examples come from published case studies; where no source was found, the row says so.
+
+\begin{table}[ht]
+\centering\footnotesize
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}p{3.6cm}YY}
+\toprule
+\textbf{Application} & \textbf{Nomad features} & \textbf{Example} & \textbf{Nomad is suitable when\ldots}\\
+\midrule
+Web applications & \texttt{service} jobs, several copies, rolling updates, health checks & HIS job designed in this work (Section~\ref{sec:medinomad}; not run) & the team wants several copies kept alive and updated without downtime, with few administrators.\\
+Microservices & Task groups, service registration, Consul integration & Target \cite{cs-target}; Jet.com \cite{cs-jet} & services run across several machines or clouds and need automatic placement.\\
+Batch processing & \texttt{batch}, \texttt{periodic} and \texttt{parameterized} jobs & GrayMeta \cite{cs-graymeta} & work is short-lived (backups, reports) and should run on whichever machine is free.\\
+Monitoring systems & \texttt{system} jobs: one instance per node & node-exporter run in this work (Section~\ref{sec:practical}); Cloudflare runs a Nomad client on every machine \cite{cs-cloudflare} & an agent must exist on every machine, including machines that join later.\\
+Data processing & Batch jobs with CPU and memory limits & Batch processing is a core use case \cite{nomad-usecases} & many tasks share a limited pool of machines.\\
+Healthcare workloads & Java driver for legacy systems, constraints, volumes, secrets & Exact Sciences moves a laboratory information system (a Java binary) to a Nomad-based platform \cite{cs-exact} & legacy clinical software must run next to new services under strict access and audit rules. No hospital deployment was found in the sources read, so MediNomad is a proposal.\\
+\bottomrule
+\end{tabularx}
+\caption{Application types, the Nomad features they use and when Nomad is a good fit.}\label{tab:usecases}
+\end{table}
+
+%------------------------------------------------------------------
+\section{Practical Implementation}\label{sec:practical}
+This section describes what was actually done and observed. All screenshots were taken during the experiments; none comes from the Internet. All times are UTC+2.
+
+\subsection{Environment and tools}
+The experiments ran on one Ubuntu virtual machine under VMware, with Nomad v2.1.1 (shown in the footer of the web UI), Docker installed and running, and a web browser. The files used come from the project repository: \texttt{config/dev.hcl}, \texttt{jobs/monitor.nomad.hcl} and \texttt{scripts/dev-demo.sh}. The script stops with an error if Nomad or Docker is missing, or if Docker is not running.
+
+\subsection{Configuring the development agent}
+\texttt{nomad agent -dev} starts one process that acts as both server and client. By default its datacenter is named \texttt{dc1}, but every job file of this project asks for \texttt{hospital-dc1}; with the default, no node would be feasible and the job would stay unplaced. This mismatch was found while preparing the demo, and \texttt{config/dev.hcl} was added to make the agent use the datacenter \texttt{hospital-dc1}, the node class \texttt{storage} and the host volumes the hospital jobs expect (Appendix~\ref{app:files}). The script starts the agent with this file, waits until the node is \emph{ready} in that datacenter, and stops with a message otherwise.
+
+\subsection{Understanding the HCL job file}
+The monitoring job is shown in Appendix~\ref{app:files}. Its main blocks are:
+\begin{itemize}
+  \item \texttt{job "node-exporter"} with \texttt{type = "system"}: run one copy on every eligible client \cite{nomad-jobspec};
+  \item \texttt{datacenters = ["hospital-dc1"]}: the feasibility filter described in Section~\ref{sec:sched};
+  \item \texttt{group "exporter"} with a \texttt{network} block that fixes port 9100 on the host, and a \texttt{service} block that registers it in Nomad's built-in service registry;
+  \item \texttt{task "exporter"} using the \texttt{docker} driver and the image \texttt{prom/node-exporter};
+  \item \texttt{resources}: 100~MHz of CPU and 64~MiB of memory, reserved for the task.
+\end{itemize}
+The job has no \texttt{restart} block, so Nomad's default restart policy applies (Section~\ref{sec:restart}).
+
+\subsection{Running Node Exporter}
+\texttt{dev-demo.sh} starts the agent, validates every job file with \texttt{nomad job validate}, and runs the monitoring job. Figure~\ref{fig:term1} shows the output. All five job files were reported as valid. Three of them (the HIS job, the PACS job and the monitoring job) also produced the advisory warning that no \texttt{shutdown\_delay} is set; this warning does not block deployment. Figure~\ref{fig:term2} shows \texttt{nomad job status node-exporter}: \texttt{Datacenters = hospital-dc1}, type system, status running, and a successful deployment with 1 placed and 1 healthy.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig6-terminal-validate.png}
+\caption{Terminal output of \texttt{dev-demo.sh}: the dev agent starts, the node becomes ready, every job file passes validation (with advisory \texttt{shutdown\_delay} warnings), and the monitoring job is submitted.}\label{fig:term1}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig7-terminal-status.png}
+\caption{\texttt{nomad job status node-exporter}: \texttt{Datacenters = hospital-dc1}, type system, status running; deployment successful (1 placed, 1 healthy); allocation \texttt{ec64ff3a} on node \texttt{b74bf43c}.}\label{fig:term2}
+\end{figure}
+
+\subsection{Verifying job and allocation status}
+The same state is visible in the web UI. Figure~\ref{fig:jobs} lists the job as \emph{Healthy} with 1/1 running allocations. Figure~\ref{fig:overview} shows the job page: 1 allocation running, 0 failed, 0 lost, 0 restarted, and the latest deployment successful with 1/1 healthy. Figure~\ref{fig:table} shows the task group \texttt{exporter} (count 1, 100~MHz, 64~MiB, matching the job file) and its allocation \texttt{ec64ff3a}, status \emph{running}, created at 19:42:33. Figure~\ref{fig:alloc} shows that the task \texttt{exporter} inside the allocation is \emph{Running}; the log pane is empty in this screenshot, so it is not evidence of the service output (the metrics check below is). Figure~\ref{fig:client} shows that the job runs on client \texttt{b74bf43c}, the only machine of this test.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig1-jobs.png}
+\caption{Nomad web UI, Jobs page: \texttt{node-exporter} (type system) is Healthy with 1/1 running allocations.}\label{fig:jobs}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig2-job-overview.png}
+\caption{Job overview: 1 allocation running, 0 failed, 0 lost, 0 restarted; latest deployment successful (1/1 healthy).}\label{fig:overview}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig5-allocations-table.png}
+\caption{Task group \texttt{exporter} (count 1; 100~MHz, 64~MiB) and its allocation \texttt{ec64ff3a}, status running, created on 28 Nov at 19:42:33.}\label{fig:table}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig3-allocation-task.png}
+\caption{Allocation \texttt{ec64ff3a}: task \texttt{exporter} is Running. The log pane is empty in this screenshot.}\label{fig:alloc}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig4-client.png}
+\caption{Clients tab of the job: client \texttt{b74bf43c} (the test VM) runs the job; job status \emph{running}.}\label{fig:client}
+\end{figure}
+
+\subsection{Monitoring Prometheus metrics}
+To check the service itself rather than only Nomad's view of it, its metrics endpoint \texttt{http://127.0.0.1:9100/metrics} was opened in the browser (Figure~\ref{fig:metrics}). It returns metrics in Prometheus text format, with metric names and values, including the exporter's own counters; the page shows one scrape served with HTTP code 200. In MediNomad, a Prometheus server would collect these metrics from every machine; that part was not built.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig8-metrics.png}
+\caption{The \texttt{node-exporter} service answering at \texttt{http://127.0.0.1:9100/metrics}: Prometheus metric names and values served by the job that Nomad started.}\label{fig:metrics}
+\end{figure}
+
+\subsection{A second run}
+The demo was run a second time to check that the result repeats. Figure~\ref{fig:second} shows a different allocation (\texttt{ec925dbd}) on a different node ID (\texttt{ac76d8dc}), submitted at 20:18, again running with a successful deployment.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig9-second-run-status.png}
+\caption{Second run of the demo: \texttt{nomad job status node-exporter} shows status running, deployment successful (1 placed, 1 healthy) and allocation \texttt{ec925dbd} on node \texttt{ac76d8dc}.}\label{fig:second}
+\end{figure}
+
+\subsection{Failure and automatic task recovery test}\label{sec:restart}
+\textbf{Setup.} In a further run (allocation \texttt{06ec0770} on node \texttt{bb7d9304}) the \texttt{node-exporter} container was stopped deliberately to simulate a task failure.
+
+\textbf{Observation.} Figure~\ref{fig:restart} shows the allocation afterwards. The task events record that the container was \emph{Terminated} with exit code 143 (128 + 15, i.e.\ it received SIGTERM), that Nomad then scheduled a restart (``Task restarting in 18.35s''), ran its image-download step and \emph{Started} the task again at 21:12:15, about 21 seconds after the termination at 21:11:54. The allocation reports \emph{Total Restarts = 1}, client status \emph{running}, task \emph{running} and deployment health \emph{healthy}. The allocation kept the same ID: Nomad restarted the task inside it instead of moving it to another node.
+
+\textbf{Explanation.} The monitoring job has no \texttt{restart} block, so the default policy for system jobs applies: 2 attempts within 30 minutes, a delay of 15 seconds, and mode \texttt{fail}; a random jitter of up to 25\% is added to the delay \cite{nomad-restart}. The observed 18.35~s lies in the expected range of 15 to about 18.75~s. With mode \texttt{fail}, once the attempts are used up within the interval Nomad stops restarting the task and the allocation fails, so a service that keeps crashing is not repaired forever \cite{nomad-restart}.
+
+\textbf{Check after recovery.} Some minutes later the service was checked from the terminal (Figure~\ref{fig:after}): a request to \texttt{http://127.0.0.1:9100/metrics} returned \texttt{HTTP/1.1 200 OK} (19:17:56 GMT, i.e.\ 21:17:56 in UTC+2, about 5 minutes 40 seconds after the task started again), and \texttt{docker ps} shows the \texttt{prom/node-exporter} container, named after allocation \texttt{06ec0770}, as ``Up 6 minutes'', which is consistent with the restart time. This check shows that the service was available again; it does not measure how long it was down.
+
+\textbf{Scope.} This is a test of \emph{task restart} on a single node. It is \emph{not} a test of node failure: with one machine there is nowhere to reschedule to.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig10-task-restart.png}
+\caption{\texttt{nomad alloc status 06ec0770} after the container was stopped: Terminated with exit code 143, restart scheduled in 18.35~s, Started again; total restarts 1, deployment health healthy.}\label{fig:restart}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/fig11-after-restart.png}
+\caption{After the automatic restart: the metrics endpoint answers \texttt{200 OK} and the container is running (``Up 6 minutes'').}\label{fig:after}
+\end{figure}
+
+%------------------------------------------------------------------
+\section{Innovative Solution: MediNomad}\label{sec:medinomad}
+
+\subsection{The problem}
+A 100-bed hospital runs its information system (HIS), its imaging archive and its backups on different machines by hand. Power and network outages are common. Failures cause (i) downtime of patient-record access, (ii) lost images when a disk dies before a backup, and (iii) dependence on one administrator who knows which service lives where. These conditions are the motivation for this project; they were not measured here.
+
+\subsection{The idea}
+Treat the hospital's machines as \emph{one pool}. Staff describe the desired services in job files; Nomad places them, restarts them and moves them when a machine dies. Everything works on the local network, so a loss of Internet access does not stop clinical services (\emph{offline-first}): servers, clients, the file server holding the HIS program and the container registry are all on the local network.
+
+\subsection{System components}
+Figure~\ref{fig:medinomad} shows the proposed architecture, and Table~\ref{tab:components} lists each service and the Nomad feature it uses. Only the monitoring job was run (Section~\ref{sec:practical}); the others are designs whose files have been validated, as the table states.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  node distance=6mm and 12mm,
+  srv/.style={draw,rounded corners,fill=blue!8,minimum width=2.4cm,minimum height=0.9cm,align=center,font=\footnotesize},
+  cli/.style={draw,rounded corners,fill=green!8,minimum width=3.3cm,minimum height=0.9cm,align=center,font=\footnotesize},
+  job/.style={draw,fill=orange!12,minimum width=2.0cm,minimum height=0.7cm,align=center,font=\scriptsize},
+  >={Stealth[length=2mm]}]
+  \node[srv] (s1) {Server 1};
+  \node[srv,right=of s1] (s2) {Server 2\\(leader)};
+  \node[srv,right=of s2] (s3) {Server 3};
+  \begin{scope}[on background layer]
+    \node[draw,dashed,rounded corners,fit=(s1)(s2)(s3),inner sep=6pt,label={[font=\scriptsize]above:Nomad servers: consensus, scheduling, ACL (tolerate 1 failure)}] (sbox) {};
+  \end{scope}
+
+  \node[cli,below=18mm of s1] (c1) {Storage node A\\\scriptsize class=storage};
+  \node[cli,right=of c1] (c2) {Storage node B\\\scriptsize class=storage};
+  \node[cli,right=of c2] (c3) {Ward node\\\scriptsize class=ward};
+
+  \node[job,below=6mm of c1,xshift=-1.1cm] (j1) {PACS\\(Orthanc)};
+  \node[job,below=6mm of c1,xshift=1.1cm] (j2) {HIS\\(Java JAR)};
+  \node[job,below=6mm of c2,xshift=-1.1cm] (j3) {Nightly\\backup};
+  \node[job,below=6mm of c2,xshift=1.1cm] (j4) {HIS\\(copy 2)};
+  \node[job,below=6mm of c3] (j5) {Report\\jobs};
+
+  \draw[->] (sbox.south) -- ++(0,-0.4) -| (c1.north);
+  \draw[->] (sbox.south) -- ++(0,-0.4) -| (c2.north);
+  \draw[->] (sbox.south) -- ++(0,-0.4) -| (c3.north);
+  \draw[-] (c1) -- (j1); \draw[-] (c1) -- (j2);
+  \draw[-] (c2) -- (j3); \draw[-] (c2) -- (j4);
+  \draw[-] (c3) -- (j5);
+
+  \node[font=\scriptsize,below=5mm of j3,xshift=2.2cm] {Every client also runs one node-exporter (system job) for monitoring};
+\end{tikzpicture}
+\caption{MediNomad architecture on the hospital LAN. Job placement shown is an example; Nomad decides the real placement.}
+\label{fig:medinomad}
+\end{figure}
+
+\begin{table}[ht]
+\centering\footnotesize
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}p{2.9cm}Y>{\raggedright\arraybackslash}p{2.4cm}}
+\toprule
+\textbf{Service} & \textbf{Job type / driver} & \textbf{Purpose and key settings} & \textbf{Status}\\
+\midrule
+HIS & service / \texttt{java} & Legacy Java JAR run directly. Two copies with a \texttt{distinct\_hosts} constraint; rolling update with automatic revert; HTTP health check; DB password from Nomad Variables. & File validated; not run.\\
+PACS & service / \texttt{docker} & Orthanc DICOM server. Pinned to \texttt{storage} nodes; host volume for images; fixed DICOM port 4242. & File validated; not run.\\
+Monitoring & system / \texttt{docker} & One node-exporter on every machine, started automatically on new nodes. & \textbf{Run and verified} on one node.\\
+Backup & periodic batch / \texttt{docker} & Restic backup at 02:00 daily, \texttt{prohibit\_overlap}; reads images read-only. & File validated; not run.\\
+Reports & parameterized batch / \texttt{docker} & Dispatched on demand with \texttt{nomad job dispatch}; replaces a hand-made queue. & File validated; not run.\\
+\bottomrule
+\end{tabularx}
+\caption{MediNomad services, the Nomad feature each one uses, and their status.}\label{tab:components}
+\end{table}
+
+\subsection{How Nomad manages the services}
+The HIS job shows the ``legacy application'' use case: no container is needed.
+\begin{lstlisting}
+job "his" {
+  datacenters = ["hospital-dc1"]
+  type        = "service"
+  update { max_parallel = 1  auto_revert = true }
+  group "his" {
+    count = 2
+    constraint { operator = "distinct_hosts"  value = "true" }
+    task "his-app" {
+      driver = "java"
+      config { jar_path = "local/his.jar" }
+      artifact { source = "http://files.hospital.local/his/his-2.4.jar"
+                 destination = "local/" }
+      resources { cpu = 500  memory = 1024 }
+    }
+  }
+}
+\end{lstlisting}
+The backup job shows Nomad as a failure-aware scheduler:
+\begin{lstlisting}
+job "nightly-backup" {
+  type = "batch"
+  periodic { crons = ["0 2 * * *"]  prohibit_overlap = true }
+  group "backup" {
+    constraint { attribute = "${node.class}"  value = "storage" }
+    volume "images" { type = "host"  source = "pacs-data"  read_only = true }
+    task "restic" { driver = "docker"
+      config { image = "restic/restic:latest"
+               args  = ["-r", "/repo", "backup", "/data"] } }
+  }
+}
+\end{lstlisting}
+(Both listings are shortened; the full files are in the repository's \texttt{jobs/} folder.)
+
+\subsection{Usage scenarios}
+\begin{table}[ht]
+\centering\footnotesize
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.5cm}YY}
+\toprule
+\textbf{Scenario} & \textbf{What Nomad is expected to do} & \textbf{Status}\\
+\midrule
+A service process crashes & The client restarts the task by the restart policy. & \textbf{Tested} for a container on one node (Section~\ref{sec:restart}).\\
+A machine running a HIS copy goes down & The scheduler places the lost copy on another machine; the second copy keeps serving meanwhile. & Designed; not tested (needs several nodes).\\
+A new machine is added & The system job starts a monitoring agent on it automatically. & Designed; not tested.\\
+Nightly backup of images & A periodic batch job copies images to an encrypted repository at 02:00. & Designed; not run.\\
+Staff request a daily lab report & A parameterized job is dispatched with the report type as a parameter. & Designed; not run.\\
+A bad HIS version is deployed & The update block stops the rollout and reverts to the previous version. & Designed; not tested.\\
+\bottomrule
+\end{tabularx}
+\caption{Usage scenarios of MediNomad and their testing status.}\label{tab:scenarios}
+\end{table}
+
+\subsection{Benefit for hospitals and the community}
+The expected benefits are qualitative and were not measured: (i) services recover without a person being present, which matters where staff are few and outages are frequent; (ii) ordinary hardware can be used, with one binary to install on each machine; (iii) everything runs on the local network; (iv) the whole setup is described in a few text files that can be read, version-controlled and handed to a new administrator. The same pattern applies to a hotel (booking, billing, door-lock integration) or a company (internal tools plus batch jobs).
+
+\subsection{Limits of the model and further development}
+MediNomad is a prototype and an architectural proposal, not a complete hospital system. Its main limits are: PACS data lives on one disk (a host volume), so losing that machine needs the backup or replicated storage; the HIS needs its own database availability plan; no Prometheus server, dashboard or alerting was built; and the proposal has not been reviewed from the clinical or legal side. Further development is listed in Sections~\ref{sec:ready} and~\ref{sec:future}.
+
+%------------------------------------------------------------------
+\section{Security and Reliability}
+Nomad is \emph{not secure by default}: without the recommended mechanisms it may be possible to abuse access to a cluster \cite{nomad-security}. Table~\ref{tab:security} relates the main risks to the mechanisms that Nomad documents, to what the repository configures, and to what was tested.
+
+\begin{table}[ht]
+\centering\footnotesize
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.6cm}YYY}
+\toprule
+\textbf{Risk} & \textbf{Nomad mechanism} \cite{nomad-security} & \textbf{In the repository} & \textbf{Tested?}\\
+\midrule
+Eavesdropping, tampering, fake agents & Mutual TLS for RPC and HTTP with certificates from one CA; encrypted traffic & \texttt{tls} blocks in \texttt{server.hcl} and \texttt{client.hcl}, internal CA & No\\
+Unauthorized use of the API & ACLs: tokens with specific capabilities & \texttt{acl \{ enabled = true \}} in \texttt{server.hcl} & No\\
+Secrets in job files & Nomad Variables; Vault recommended for dynamic secrets and certificate rotation & HIS and backup jobs read passwords with \texttt{nomadVar} templates & No (jobs not run)\\
+Data at rest & Server and client data is unencrypted at rest & Backups encrypted by restic; disk encryption must be added & No\\
+Service crash & Restart policy & Default policy & \textbf{Yes} (one task)\\
+Loss of a node or server & Rescheduling by the scheduler; consensus among servers \cite{nomad-arch,nomad-sched} & \texttt{distinct\_hosts}; three servers (quorum of two) & No\\
+\bottomrule
+\end{tabularx}
+\caption{Security and reliability measures: documented mechanisms, repository configuration and test status.}\label{tab:security}
+\end{table}
+
+\textbf{Protecting services and connections.} Servers and clients authenticate each other with certificates signed by the same CA, and agent traffic is encrypted; the three ports (4646, 4647, 4648) should only be reachable from the hospital network \cite{nomad-security}. \textbf{Access control.} With ACLs enabled, each operator or application gets a token limited to what it needs; namespaces can separate teams, and enforcing them requires ACLs \cite{nomad-security}. \textbf{Secrets.} Passwords are kept in Nomad Variables and injected into the task environment by a template, so they do not appear in job files; Vault is recommended for production \cite{nomad-security}. \textbf{Monitoring and recovery.} Node-exporter exposes machine metrics; the restart policy repairs crashed tasks (tested); rescheduling and rolling update with revert are configured but not tested.
+
+\textbf{Risk of depending on one node.} The demonstration ran everything on one machine, which is a single point of failure for the server, the client and all tasks; this is acceptable for a demo but not for operation. The hospital design uses three servers (so one can fail) and at least two clients. \textbf{The demo itself is insecure by design}: the development agent runs without ACLs or TLS and the script binds it to all network interfaces, so it must only be run on a trusted network.
+
+%------------------------------------------------------------------
+\section{Evaluation and Discussion}\label{sec:eval}
+
+\subsection{What did the practical work prove?}
+It proved that the development setup works on one machine; that all five job files are valid; that the monitoring job is placed in the datacenter \texttt{hospital-dc1}, becomes healthy and serves real metrics; that the result repeats; and that Nomad restarts a task automatically after its container is stopped. It did \emph{not} prove that the hospital jobs run, that a lost machine is recovered, or how long recovery takes. Table~\ref{tab:tests} lists every test.
+
+\begin{table}[ht]
+\centering\footnotesize
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.5cm}>{\raggedright\arraybackslash}p{3.0cm}YY>{\raggedright\arraybackslash}p{1.8cm}}
+\toprule
+\textbf{\#} & \textbf{Test} & \textbf{Expected result} & \textbf{Actual result} & \textbf{Status}\\
+\midrule
+1 & Validate the five job files & All files pass \texttt{nomad job validate} & All five valid; 3 advisory \texttt{shutdown\_delay} warnings (Fig.~\ref{fig:term1}) & Passed\\
+2 & Dev agent with \texttt{dev.hcl} & Node ready in \texttt{hospital-dc1} & Node ready; job placed there (Fig.~\ref{fig:term2}) & Passed\\
+3 & Run the monitoring job & Allocation running, deployment healthy & 1/1 running, healthy, deployment successful (Figs.~\ref{fig:jobs}--\ref{fig:client}) & Passed\\
+4 & Metrics endpoint & Prometheus metrics at port 9100 & Metrics served, HTTP 200 (Fig.~\ref{fig:metrics}) & Passed\\
+5 & Repeat the run & Same result & Different allocation and node ID, running (Fig.~\ref{fig:second}) & Passed\\
+6 & Task failure: stop the container & Nomad restarts the task by its policy & Exit code 143; restart in 18.35~s; 1 restart; healthy; HTTP 200 afterwards (Figs.~\ref{fig:restart}, \ref{fig:after}) & Passed (single node)\\
+7 & Run the HIS, PACS, backup and report jobs & Jobs run as designed & Not run (need hospital resources and extra setup) & Not tested\\
+8 & Node failure or drain & Lost work is rescheduled to another node & Not possible with one machine & Not tested\\
+9 & Server failure and leader election & New leader; no interruption & Needs three servers & Not tested\\
+10 & Bad update with auto-revert & Previous HIS version restored & Not run & Not tested\\
+\bottomrule
+\end{tabularx}
+\caption{Summary of tests: expected result, actual result and status.}\label{tab:tests}
+\end{table}
+
+\subsection{Strengths}
+A single binary and one development-mode command were enough to get a working scheduler and web UI; job files are short and readable; the UI, CLI and logs show consistent information; and the restart behavior followed the documented default policy, including its random delay.
+
+\subsection{Limitations and problems encountered}
+\begin{itemize}
+  \item The development agent defaults to datacenter \texttt{dc1}, which did not match the job files; this blocked the first version of the demo script and was fixed with \texttt{config/dev.hcl}.
+  \item Validation prints \texttt{shutdown\_delay} warnings for jobs that register services; they are advisory, and the files were left unchanged because they were the ones tested.
+  \item The \texttt{stdout} pane in the UI was empty for the exporter, so the metrics endpoint had to be used as evidence of service output.
+  \item The failure test covers a single task on a single node, one observation only; with the default policy repeated crashes eventually lead to a failed allocation.
+  \item Stateful data (PACS images) is tied to a disk through a host volume.
+  \item Nomad's ecosystem is smaller than Kubernetes' and its BUSL license should be checked for the intended use \cite{nomad-readme}.
+\end{itemize}
+
+\subsection{What is needed for a real hospital}\label{sec:ready}
+Before any real deployment: (i) a multi-machine cluster with three servers and at least two clients, with tests of node and server failure; (ii) ACLs and mutual TLS enabled and tested, secrets managed in Vault, and disk encryption; (iii) replicated storage or a tested restore procedure for medical images, and a database availability plan for the HIS; (iv) monitoring with alerts (Prometheus server and dashboards); (v) a legal and clinical review of privacy and patient-safety requirements; (vi) trained staff and a written recovery procedure.
+
+%------------------------------------------------------------------
+\section{Conclusion and Future Work}\label{sec:future}
+Nomad answers a practical need: running old and new software together on a few machines with automatic recovery and little operational overhead. The study showed what Nomad is, how its servers, scheduler, allocations and drivers fit together, and where it is used. The practical work gave documented evidence on one machine: valid job files, a healthy monitoring job with real metrics, and an automatic task restart after a failure. MediNomad applies the same mechanisms to a hospital as a prototype and architectural proposal.
+
+\textbf{Future work}: deploy the repository on three test machines; run the HIS stand-in, PACS and backup jobs; test node failure, server failure and rolling-update revert and measure recovery times; enable ACLs and TLS; add a Prometheus server with dashboards; and evaluate the design with hospital IT staff.
+
+%------------------------------------------------------------------
+\begin{thebibliography}{99}\small
+\bibitem{nomad-readme} HashiCorp, ``hashicorp/nomad'' repository and README. \url{https://github.com/hashicorp/nomad}
+\bibitem{nomad-usecases} HashiCorp, ``Nomad use cases,'' Nomad documentation v1.11.x. \url{https://developer.hashicorp.com/nomad/docs/v1.11.x/use-cases}
+\bibitem{nomad-arch} HashiCorp, ``Nomad architecture,'' Nomad documentation. \url{https://developer.hashicorp.com/nomad/docs/architecture}
+\bibitem{nomad-sched} HashiCorp, ``How Nomad job scheduling works,'' Nomad documentation. \url{https://developer.hashicorp.com/nomad/docs/concepts/scheduling/how-scheduling-works}
+\bibitem{nomad-restart} HashiCorp, ``restart block in the job specification,'' Nomad documentation. \url{https://developer.hashicorp.com/nomad/docs/job-specification/restart}
+\bibitem{nomad-docker} HashiCorp, ``Use the Docker task driver in a job,'' Nomad documentation. \url{https://developer.hashicorp.com/nomad/docs/job-declare/task-driver/docker}
+\bibitem{nomad-security} HashiCorp, ``Security model,'' Nomad documentation. \url{https://developer.hashicorp.com/nomad/docs/architecture/security}
+\bibitem{nomad-glossary} HashiCorp, ``Nomad glossary.'' \url{https://docs.hashicorp.com/nomad/docs/glossary}
+\bibitem{nomad-jobspec} HashiCorp, ``Job specification.'' \url{https://developer.hashicorp.com/nomad/docs/job-specification}
+\bibitem{nomad-tutorial} HashiCorp, ``Deploy and update an example application'' (Get Started tutorial). \url{https://developer.hashicorp.com/nomad/tutorials/get-started/gs-deploy-job}
+\bibitem{nomad-vs-k8s} HashiCorp, ``Nomad vs. Kubernetes.'' \url{https://www.nomadproject.io/intro/vs/kubernetes}
+\bibitem{k8s-compare} J. Konik, ``Nomad vs. Kubernetes: Is simpler ever better?'' Earthly blog. \url{https://earthly.dev/blog/nomad-vs-kubernetes/}
+\bibitem{cs-cloudflare} HashiCorp case study, ``Cloudflare achieves reliable edge task scheduling with HashiCorp Nomad and Consul.'' casestudies.com.
+\bibitem{cs-target} HashiCorp case study, ``Target scales microservices across clouds with HashiCorp Nomad.'' casestudies.com.
+\bibitem{cs-exact} T. Feyereisen, ``Multi-tenant workloads \& automated compliance with Nomad \& the HashiStack at Exact Sciences,'' HashiCorp, Dec.\ 2020. \url{https://hashicorp.com/resources/multi-tenant-workloads-automated-compliance-nomad-hashistack-exact-sciences}
+\bibitem{cs-jet} HashiCorp case study, ``Jet.com enables self-service traffic routing with HashiCorp Nomad and Consul.'' casestudies.com.
+\bibitem{cs-graymeta} HashiCorp case study, ``GrayMeta achieves scalable, secure batch processing with HashiCorp Nomad.'' casestudies.com.
+\end{thebibliography}
+
+%------------------------------------------------------------------
+\appendix
+\section{Commands used}\label{app:cmds}
+\begin{lstlisting}[language=bash,morekeywords={nomad,docker,curl}]
+# One-laptop demo: dev agent + validate all jobs + run monitoring job
+./scripts/dev-demo.sh
+
+# In a second terminal
+export NOMAD_ADDR=http://127.0.0.1:4646
+nomad job status node-exporter          # job, deployment, allocation
+nomad alloc status <ALLOC_ID>           # task events, restarts
+docker ps                               # container named <task>-<alloc-id>
+curl -I http://127.0.0.1:9100/metrics   # service answers 200 OK
+docker stop <CONTAINER_ID>              # simulate a task failure
+\end{lstlisting}
+Web UI: \texttt{http://127.0.0.1:4646/ui/jobs}; metrics: \texttt{http://127.0.0.1:9100/metrics}.
+
+\section{Important job and configuration files}\label{app:files}
+\textbf{config/dev.hcl} (makes the development agent match the job files):
+\begin{lstlisting}
+datacenter = "hospital-dc1"
+client {
+  node_class = "storage"
+  host_volume "pacs-data"   { path = "/tmp/medinomad/pacs"   read_only = false }
+  host_volume "backup-repo" { path = "/tmp/medinomad/backup" read_only = false }
+}
+\end{lstlisting}
+\textbf{jobs/monitor.nomad.hcl} (the job that was run):
+\begin{lstlisting}
+job "node-exporter" {
+  datacenters = ["hospital-dc1"]
+  type        = "system"
+  group "exporter" {
+    network {
+      mode = "host"
+      port "metrics" { static = 9100 }
+    }
+    service {
+      name     = "node-exporter"
+      port     = "metrics"
+      provider = "nomad"
+    }
+    task "exporter" {
+      driver = "docker"
+      config {
+        image        = "prom/node-exporter:latest"
+        network_mode = "host"
+        ports        = ["metrics"]
+      }
+      resources { cpu = 100  memory = 64 }
+    }
+  }
+}
+\end{lstlisting}
+
+\section{Repository layout}
+\begin{lstlisting}[language={}]
+medinomad/
+  README.md
+  paper/            main.tex, main.pdf, figures/
+  config/           server.hcl, client.hcl, dev.hcl
+  jobs/             his, pacs, monitor, backup, report (*.nomad.hcl)
+  scripts/          dev-demo.sh, failure-test.sh
+\end{lstlisting}
+
+\end{document}
